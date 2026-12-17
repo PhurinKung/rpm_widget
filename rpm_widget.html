@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RPM Live</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1c2430; --muted: #6b7684;
+    --line: #20b2aa; --fill: rgba(32,178,170,.14); --grid: #e3e7ec; --ok: #2e9d5b; --bad: #d64545;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12171d; --panel: #1a212a; --text: #e8edf3; --muted: #8b97a6;
+      --line: #40e0d0; --fill: rgba(64,224,208,.15); --grid: #2a333e; --ok: #4cc27f; --bad: #ef6b6b;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+    padding: 12px; display: flex; flex-direction: column; gap: 10px;
+  }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .now { font-size: 40px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; }
+  .now small { font-size: 14px; font-weight: 400; color: var(--muted); margin-left: 6px; }
+  .stats { display: flex; gap: 16px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .stats b { color: var(--text); font-weight: 600; }
+  #status { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  #dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); }
+  #dot.on { background: var(--ok); }
+  .chart { flex: 1; min-height: 180px; background: var(--panel); border-radius: 8px; padding: 8px; position: relative; }
+  canvas { width: 100%; height: 100%; display: block; }
+  .ctl { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  select, button, input {
+    font: inherit; color: var(--text); background: var(--panel);
+    border: 1px solid var(--grid); border-radius: 6px; padding: 4px 8px;
+  }
+  button { cursor: pointer; }
+  button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--line); outline-offset: 1px; }
+  input { width: 190px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="now"><span id="cur">--</span><small>RPM</small></div>
+  <div class="stats">
+    <span>เฉลี่ย <b id="avg">--</b></span>
+    <span>สูงสุด <b id="max">--</b></span>
+    <span>ต่ำสุด <b id="min">--</b></span>
+  </div>
+  <div id="status"><span id="dot"></span><span id="stxt">กำลังเชื่อมต่อ...</span></div>
+</header>
+
+<div class="chart"><canvas id="cv"></canvas></div>
+
+<div class="ctl">
+  <label>ช่วงเวลา
+    <select id="win">
+      <option value="30">30 วินาที</option>
+      <option value="60" selected>1 นาที</option>
+      <option value="300">5 นาที</option>
+    </select>
+  </label>
+  <label>Topic <input id="topic" value="cmuembed/fri21/rpm"></label>
+  <button id="pause">หยุดชั่วคราว</button>
+  <button id="clear">ล้างกราฟ</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+(function () {
+  // ถ้าฝังในหน้า https ต้องใช้ wss (8081) ถ้าเปิดไฟล์ในเครื่องใช้ ws (8080) ก็ได้
+  var BROKER = location.protocol === "https:" ? "wss://test.mosquitto.org:8081" : "ws://test.mosquitto.org:8080";
+  var MAX_POINTS = 4000;
+
+  var data = [];           // {t: ms, v: rpm}
+  var paused = false;
+  var client = null;
+  var topicEl = document.getElementById("topic");
+  var winEl = document.getElementById("win");
+  var cv = document.getElementById("cv");
+  var ctx = cv.getContext("2d");
+
+  function css(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
+  function setStatus(on, txt) {
+    document.getElementById("dot").className = on ? "on" : "";
+    document.getElementById("stxt").textContent = txt;
+  }
+
+  function connect() {
+    if (typeof mqtt === "undefined") { setStatus(false, "โหลดไลบรารี MQTT ไม่ได้"); return; }
+    if (client) client.end(true);
+    client = mqtt.connect(BROKER, {
+      clientId: "rpm_widget_" + Math.random().toString(16).slice(2, 8),
+      reconnectPeriod: 2000
+    });
+    client.on("connect", function () {
+      setStatus(true, "เชื่อมต่อแล้ว");
+      client.subscribe(topicEl.value.trim());
+    });
+    client.on("reconnect", function () { setStatus(false, "กำลังเชื่อมต่อใหม่..."); });
+    client.on("close", function () { setStatus(false, "ขาดการเชื่อมต่อ"); });
+    client.on("error", function () { setStatus(false, "เชื่อมต่อไม่สำเร็จ"); });
+    client.on("message", function (t, payload) {
+      if (paused) return;
+      var v = parseFloat(payload.toString());
+      if (!isFinite(v)) return;
+      data.push({ t: Date.now(), v: v });
+      if (data.length > MAX_POINTS) data.shift();
+    });
+  }
+
+  function resize() {
+    var r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+    cv.width = Math.round(r.width * d);
+    cv.height = Math.round(r.height * d);
+    ctx.setTransform(d, 0, 0, d, 0, 0);
+  }
+
+  function draw() {
+    var W = cv.clientWidth, H = cv.clientHeight;
+    var padL = 44, padR = 8, padT = 8, padB = 22;
+    var pw = W - padL - padR, ph = H - padT - padB;
+    ctx.clearRect(0, 0, W, H);
+
+    var span = parseInt(winEl.value, 10) * 1000;
+    var now = Date.now(), t0 = now - span;
+    var pts = data.filter(function (p) { return p.t >= t0; });
+
+    // แกน Y
+    var lo = 0, hi = 10;
+    if (pts.length) {
+      hi = Math.max.apply(null, pts.map(function (p) { return p.v; }));
+      hi = Math.max(10, Math.ceil(hi * 1.15 / 10) * 10);
+    }
+    function X(t) { return padL + ((t - t0) / span) * pw; }
+    function Y(v) { return padT + ph - ((v - lo) / (hi - lo)) * ph; }
+
+    ctx.font = "11px system-ui, sans-serif";
+    ctx.fillStyle = css("--muted"); ctx.strokeStyle = css("--grid"); ctx.lineWidth = 1;
+    ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    for (var i = 0; i <= 4; i++) {
+      var v = lo + (hi - lo) * i / 4, y = Math.round(Y(v)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+      ctx.fillText(Math.round(v), padL - 6, y);
+    }
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    for (var k = 0; k <= 4; k++) {
+      var sec = Math.round(span / 1000 * (1 - k / 4));
+      ctx.fillText(sec === 0 ? "ตอนนี้" : "-" + sec + "s", padL + pw * k / 4, H - padB + 6);
+    }
+
+    if (pts.length < 2) {
+      ctx.fillStyle = css("--muted"); ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("รอข้อมูลจาก " + topicEl.value, padL + pw / 2, padT + ph / 2);
+    } else {
+      ctx.beginPath();
+      pts.forEach(function (p, i) { i ? ctx.lineTo(X(p.t), Y(p.v)) : ctx.moveTo(X(p.t), Y(p.v)); });
+      ctx.strokeStyle = css("--line"); ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.stroke();
+      ctx.lineTo(X(pts[pts.length - 1].t), Y(0)); ctx.lineTo(X(pts[0].t), Y(0)); ctx.closePath();
+      ctx.fillStyle = css("--fill"); ctx.fill();
+
+      var vals = pts.map(function (p) { return p.v; });
+      var sum = vals.reduce(function (a, b) { return a + b; }, 0);
+      document.getElementById("cur").textContent = vals[vals.length - 1].toFixed(1);
+      document.getElementById("avg").textContent = (sum / vals.length).toFixed(1);
+      document.getElementById("max").textContent = Math.max.apply(null, vals).toFixed(1);
+      document.getElementById("min").textContent = Math.min.apply(null, vals).toFixed(1);
+    }
+    requestAnimationFrame(draw);
+  }
+
+  document.getElementById("pause").onclick = function () {
+    paused = !paused; this.textContent = paused ? "เล่นต่อ" : "หยุดชั่วคราว";
+  };
+  document.getElementById("clear").onclick = function () { data = []; };
+  topicEl.addEventListener("change", function () { data = []; connect(); });
+  window.addEventListener("resize", resize);
+
+  resize(); connect(); draw();
+})();
+</script>
+</body>
+</html>
